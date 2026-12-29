@@ -12,6 +12,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 jobs:
 
@@ -26,6 +27,38 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
+          persist-credentials: false
+          # Sonar only reads these sources. Nothing from the pull request is executed or trusted here:
+          # the PR data comes from the GitHub API, the scanner configuration from the base branch,
+          # and the build archive is checked before it is unpacked.
+          allow-unsafe-pr-checkout: true
+
+      - name: Find the pull request
+        id: pr
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd #v8.0.0
+        with:
+          script: |
+            const headSha = context.payload.workflow_run.head_sha;
+            const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: headSha,
+            });
+            const pr = prs.find((p) => p.state === 'open' && p.head.sha === headSha);
+            if (!pr) {
+              core.setFailed(`No open pull request found for ${headSha}`);
+              return;
+            }
+            // The branch names end up in the scanner arguments: accept only plain names
+            for (const name of [pr.head.ref, pr.base.ref]) {
+              if (!/^[A-Za-z0-9._\/-]+$/.test(name)) {
+                core.setFailed(`Unexpected branch name: ${name}`);
+                return;
+              }
+            }
+            core.setOutput('number', pr.number);
+            core.setOutput('branch', pr.head.ref);
+            core.setOutput('base', pr.base.ref);
 
       - name: Download Java built artifact
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd #v8.0.0
@@ -49,26 +82,45 @@ jobs:
             fs.writeFileSync(`${process.env.GITHUB_WORKSPACE}/java-built-files.zip`, Buffer.from(download.data));
 
       - name: Unzip java built artifact
-        run: |
-          unzip java-built-files.zip
+        run: unzip java-built-files.zip java-build.tar.gz
 
       - name: Unpacking the build results
-        run: tar xf java-build.tar.gz
+        # The archive comes from the pull request build: accept only plain files and directories in java/build and java/lib
+        run: |
+          if tar tvf java-build.tar.gz | grep -qvE '^[-d]'; then echo 'Unexpected entry type in the archive'; exit 1; fi
+          if tar tf java-build.tar.gz | grep -qvE '^java/(build|lib)(/|$)'; then echo 'Unexpected path in the archive'; exit 1; fi
+          if tar tf java-build.tar.gz | grep -qE '(^|/)\.\.(/|$)'; then echo 'Parent directory in the archive path'; exit 1; fi
+          tar xf java-build.tar.gz
 
-      - name: Read the PR data file
-        run: cat pr_data >>"$GITHUB_ENV"
+      - name: Refuse symbolic links that leave the workspace
+        # The scanner uploads the content of the files it indexes, a link to a runner file would leak it
+        run: |
+          workspace=$(realpath "$PWD")
+          while IFS= read -r link; do
+            case "$(realpath -m "$link")" in
+              "$workspace"/*) ;;
+              *) echo "Symbolic link outside the workspace: $link"; exit 1 ;;
+            esac
+          done < <(git ls-files -s | awk '$1 == "120000" { print $4 }')
+
+      - name: Use the scanner configuration of the base branch
+        env:
+          PR_BASE: ${{ steps.pr.outputs.base }}
+        run: |
+          git fetch --depth=1 origin "$PR_BASE"
+          git checkout FETCH_HEAD -- sonar-project.properties
 
       - name: SonarCloud Scan
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONARQUBE_AUTH_UYUNI }}
-          PR_BRANCH: ${{ github.event.workflow_run.head_branch }}
         with:
           args: >
             -Dsonar.junit.reportPaths=""
             -Dsonar.coverage.jacoco.xmlReportPaths=""
             -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
-            -Dsonar.pullrequest.key=${{ env.PR_NUMBER }}
-            -Dsonar.pullrequest.branch=${{ env.PR_BRANCH }}
-            -Dsonar.pullrequest.base=${{ env.PR_BASE }}
+            -Dsonar.host.url=https://sonarcloud.io
+            -Dsonar.pullrequest.key=${{ steps.pr.outputs.number }}
+            -Dsonar.pullrequest.branch=${{ steps.pr.outputs.branch }}
+            -Dsonar.pullrequest.base=${{ steps.pr.outputs.base }}
